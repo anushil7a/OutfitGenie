@@ -1,0 +1,62 @@
+name: Project status
+on:
+  push:
+    branches: [main]
+permissions: {}
+jobs:
+  project-status:
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      contents: write
+    concurrency:
+      group: project-status-main
+      cancel-in-progress: false
+    steps:
+      - name: Refresh STATUS.md from main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: python
+        run: |
+          import base64, json, os, re, subprocess
+          
+          repo = os.environ["GITHUB_REPOSITORY"]
+          def api(path, payload=None):
+              args = ["gh", "api", "repos/" + repo + "/" + path]
+              if payload is not None:
+                  args += ["--method", "PUT", "--input", "-"]
+              return json.loads(subprocess.check_output(args, input=json.dumps(payload).encode() if payload else None))
+          
+          message = "docs: refresh recent commits in STATUS.md"
+          begin, end = "<!-- recent:start -->", "<!-- recent:end -->"
+          def update():
+              head = os.environ["GITHUB_SHA"]
+              if api("commits/main")["sha"] != head:
+                  print("Superseded by another push.")
+                  return
+              file = api("contents/STATUS.md?ref=" + head)
+              old = base64.b64decode(file["content"]).decode()
+              if old.count(begin) != 1 or old.count(end) != 1 or old.index(begin) > old.index(end):
+                  raise ValueError("Restore the two recent commit markers in STATUS.md.")
+              before, after = old.split(begin)[0], old.split(end)[1]
+              changes = []
+              for row in api("commits?sha=" + head + "&per_page=20"):
+                  subject = (row["commit"]["message"].splitlines() or ["Untitled commit"])[0]
+                  if subject == message:
+                      continue
+                  sha = row["sha"]
+                  assert re.fullmatch("[a-f0-9]{40}", sha)
+                  title = " ".join(subject.split())[:110]
+                  title = re.sub(r"([\\\x60*_\[\]<>!|])", r"\\\1", title)
+                  changes.append(f"- [{sha[:7]}](https://github.com/{repo}/commit/{sha}) {title}")
+                  if len(changes) == 3:
+                      break
+              new = before + begin + "\n" + "\n".join(changes) + "\n" + end + after
+              if new == old or api("commits/main")["sha"] != head:
+                  return
+              api("contents/STATUS.md", {"message": message, "branch": "main", "sha": file["sha"],
+                                          "content": base64.b64encode(new.encode()).decode()})
+              print("Updated the recent commits section only.")
+          
+          update()
